@@ -1,0 +1,104 @@
+{
+  "name": "claude-worktrack",
+  "displayName": "Claude Worktrack",
+  "description": "Tracks Claude Code work that is not in the main branch yet: worktrees, their agents, unmerged commits, undo checkpoints and local changes.",
+  "version": "0.0.1",
+  "publisher": "LMauricius",
+  "license": "GPL-3.0-only",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": ["SCM Providers", "Other"],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "views": {
+      "scm": [
+        {
+          "id": "worktrack.view",
+          "name": "Claude Work",
+          "icon": "$(sparkle)"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "worktrack.view",
+        "contents": "The workspace folder is not inside a git repository.",
+        "when": "!worktrack.hasRepo"
+      }
+    ],
+    "commands": [
+      { "command": "worktrack.refresh", "title": "Refresh", "category": "Worktrack", "icon": "$(refresh)" },
+      { "command": "worktrack.viewAsTree", "title": "View as Tree", "category": "Worktrack", "icon": "$(list-tree)" },
+      { "command": "worktrack.viewAsList", "title": "View as List", "category": "Worktrack", "icon": "$(list-flat)" },
+      { "command": "worktrack.click", "title": "Select", "category": "Worktrack" },
+      { "command": "worktrack.openFile", "title": "Open File", "category": "Worktrack", "icon": "$(go-to-file)" }
+    ],
+    "configuration": {
+      "title": "Claude Worktrack",
+      "properties": {
+        "worktrack.viewMode": {
+          "type": "string",
+          "enum": ["tree", "list"],
+          "default": "list",
+          "description": "Show the changed files of each node as a folder tree or as a flat list."
+        },
+        "worktrack.baseBranch": {
+          "type": "string",
+          "default": "",
+          "description": "Branch that counts as the main repository. Empty means the branch checked out in the main worktree."
+        },
+        "worktrack.agents": {
+          "type": "string",
+          "enum": ["live", "recent", "all"],
+          "enumDescriptions": [
+            "Only running sessions and unfinished subagents.",
+            "Running ones, plus any active within worktrack.recentMinutes.",
+            "Every session and subagent whose working directory was in the worktree."
+          ],
+          "default": "recent",
+          "description": "Which agents are listed as working on a worktree."
+        },
+        "worktrack.recentMinutes": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 1,
+          "description": "Activity window, in minutes, for worktrack.agents set to recent."
+        },
+        "worktrack.claudeConfigDir": {
+          "type": "string",
+          "default": "",
+          "description": "Claude Code configuration directory. Empty means $CLAUDE_CONFIG_DIR, or ~/.claude. Takes effect after a window reload."
+        }
+      }
+    },
+    "menus": {
+      "view/title": [
+        { "command": "worktrack.viewAsTree", "when": "view == worktrack.view && config.worktrack.viewMode == list", "group": "navigation@1" },
+        { "command": "worktrack.viewAsList", "when": "view == worktrack.view && config.worktrack.viewMode == tree", "group": "navigation@1" },
+        { "command": "worktrack.refresh", "when": "view == worktrack.view", "group": "navigation@2" }
+      ],
+      "view/item/context": [
+        { "command": "worktrack.openFile", "when": "view == worktrack.view && viewItem == file", "group": "inline" }
+      ],
+      "commandPalette": [
+        { "command": "worktrack.click", "when": "false" },
+        { "command": "worktrack.openFile", "when": "false" }
+      ]
+    }
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "package": "npm run check && node esbuild.mjs --production",
+    "vscode:prepublish": "npm run package"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/vscode": "~1.100.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}
