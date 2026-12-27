@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
 import { commonDir, git, listWorktrees, show } from './git';
 import { ClaudeIndex } from './claude';
 import type { AgentFilter } from './claude';
-import { buildWorktree } from './model';
+import { buildOutside, buildWorktree } from './model';
 import { ROW_SCHEME, SIDE_SCHEME, WorktrackView } from './view';
 import type { ViewMode } from './view';
 
@@ -183,7 +183,12 @@ async function start(ctx: vscode.ExtensionContext, out: vscode.OutputChannel): P
       agents: index.agents(info.path, filter, recentMs),
       sessionLabel: (id) => index.sessionLabel(id),
     })));
-    view.setModel(models);
+    const outside = await buildOutside({
+      worktreePaths: paths, checkpoints, since: Date.now() - recentMs,
+      agents: models.flatMap((m) => m.agents),
+      sessionLabel: (id) => index.sessionLabel(id),
+    });
+    view.setModel(models, outside);
 
     watchers.sync(paths);
   };

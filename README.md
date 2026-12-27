@@ -1,6 +1,6 @@
 # Claude Worktrack
 
-A VS Code view that shows the Claude Code work in your repository that has not reached the main branch yet. It lists every git worktree with the agents working in it. Under each worktree you see its unmerged commits, then Claude's undo checkpoints, and finally the local changes that belong to neither.
+A VS Code view that shows the Claude Code work in your repository that has not reached the main branch yet. It lists every git worktree with the agents working in it. Under each worktree you see its unmerged commits, then Claude's undo checkpoints, and finally the local changes that belong to neither. Work that Claude does on files outside every worktree is listed separately, per session.
 
 The view appears as **Claude Work** in the Source Control sidebar. It reads git and Claude Code's local files only; it never writes to either.
 
@@ -29,11 +29,16 @@ Reload the editor window afterwards. For VSCodium, use `codium` in the last step
 flowchart TD
     W[Worktree: branch, agents] --> C[Commits not in the main branch]
     W --> S[Claude checkpoint steps not in HEAD]
+    W --> P[Sessions, when several are active]
     W --> N[Current: remaining local changes]
-    C --> F1[Changed files]
-    S --> F2[Changed files]
-    N --> F3[Changed files]
+    P --> PS[The session's steps]
+    P --> PN[The session's Current]
+    O[Outside worktrees] --> OP[Sessions]
+    OP --> OS[Recent steps]
+    OP --> ON[Current]
 ```
+
+Every step and Current node lists its changed files.
 
 **Worktrees** come from `git worktree list`, with the main checkout first. Agents working in a worktree appear next to its name: `●` marks a busy session, `○` an idle one. The tooltip lists each agent with its type, task and last activity.
 
@@ -45,12 +50,16 @@ flowchart TD
 
 A session belongs to a worktree when it was started there or when it edited files there, so sessions started elsewhere (for example with `/add-dir`) are included. Files changed inside a worktree always belong to that worktree. Files matched by `.gitignore` are left out.
 
+**Sessions** appear under a worktree when two or more of its sessions are active, as decided by `worktrack.agents`. Each session node holds that session's steps and its own Current: the files that changed since its latest prompt started. A file that several sessions could claim goes to the session whose latest prompt is newest. Edits made outside Claude stay in the worktree's Current. Steps of sessions that are no longer active stay directly under the worktree. A session with no work gets a node only while it is running.
+
+**Outside worktrees** lists the work of active sessions on files that lie under no worktree, such as notes in another directory. Without git, nothing marks this work as finished, so it is shown for a limited time instead. Steps appear while they ended within `worktrack.recentMinutes`. A session's Current shows the outside files that changed since its latest prompt started.
+
 Clicking a file opens its diff. The **Open File** button on a row opens the file itself.
 
 ## Navigation
 
 - Clicking a row that is not focused focuses and expands it. Clicking the focused row toggles it.
-- Clicking **Current** makes the focus follow the newest work. When that work turns into a step or a commit, the focus stays on Current. The new node starts expanded if Current was expanded at that moment, and collapsed otherwise.
+- Clicking a **Current** node makes the focus follow the newest work in it. When that work turns into a step or a commit, the focus stays on Current. The new node starts expanded if Current was expanded at that moment, and collapsed otherwise.
 - Clicking any other row ends the following.
 - The title bar button switches the file rows between a flat list and a folder tree. Commits, steps and Current keep their structure in both modes.
 
@@ -63,12 +72,14 @@ Clicking a file opens its diff. The **Open File** button on a row opens the file
 | `worktrack.hideCherryPicked` | `true` | Hide commits whose patch already exists in the main branch (as found by `git log --cherry-pick`). Merge commits are always shown. |
 | `worktrack.hideStaged` | `true` | Treat staged changes as committed. Steps and Current are compared with the index instead of HEAD, so only unstaged work is shown. |
 | `worktrack.agents` | `recent` | Which agents are listed: `live` (running only), `recent` (running, or active within `recentMinutes`) or `all`. |
-| `worktrack.recentMinutes` | `60` | The activity window for `recent`. |
+| `worktrack.recentMinutes` | `60` | The activity window for `recent`, and how long steps stay under **Outside worktrees**. |
 | `worktrack.claudeConfigDir` | empty | The Claude Code configuration directory. When empty, it is `$CLAUDE_CONFIG_DIR`, or else `~/.claude`. Takes effect after a window reload. |
 
 ## Limitations
 
 - Checkpoints, transcripts and the session registry are internal Claude Code files without a stable format. A Claude Code update may change them; the view then shows less detail until the extension is adapted.
+- Subagents record their edits in their parent session's checkpoints, so work is grouped by session, never by subagent.
+- A session's Current claims every file it tracks that changed since its latest prompt started, including edits made by other means in that time.
 - Claude Code does not checkpoint edits made through shell commands. Those changes land in the following step, or in Current.
 - The first scan reads every Claude Code transcript on the machine once, which can take a second or two. Later updates read only what was appended.
 - Steps are compared with HEAD using SHA-1 blob ids. In a SHA-256 repository, steps stay listed after they are committed.

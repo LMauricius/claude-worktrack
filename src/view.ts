@@ -1,17 +1,23 @@
-// Tree view: worktrees → groups → files (flat list, or folders in tree mode).
+// Tree view: worktrees → [groups, sessions → groups, Current] → files (flat
+// list, or folders in tree mode), then the outside section: sessions → groups.
 // Owns the click/focus/follow rules; the model knows nothing about them.
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import type { FileChange, Group, Side, WorktreeModel } from './model';
+import { OUTSIDE_ROOT } from './model';
+import type { FileChange, Group, SessionModel, Side, WorktreeModel } from './model';
 
 export type ViewMode = 'tree' | 'list';
 
-type Node = WtNode | GroupNode | DirNode | FileNode;
+// `root`: the directory file paths are relative to (a worktree, or
+// OUTSIDE_ROOT); it also scopes follow mode.
+type Node = WtNode | OutNode | SessionNode | GroupNode | DirNode | FileNode;
 interface NodeBase { id: string; parent: Node | undefined; children: Node[] }
 interface WtNode extends NodeBase { t: 'wt'; wt: WorktreeModel }
-interface GroupNode extends NodeBase { t: 'group'; wt: string; g: Group }
-interface DirNode extends NodeBase { t: 'dir'; wt: string; name: string; rel: string }
-interface FileNode extends NodeBase { t: 'file'; wt: string; g: Group; f: FileChange }
+interface OutNode extends NodeBase { t: 'out' }
+interface SessionNode extends NodeBase { t: 'session'; s: SessionModel }
+interface GroupNode extends NodeBase { t: 'group'; root: string; g: Group }
+interface DirNode extends NodeBase { t: 'dir'; root: string; name: string; rel: string }
+interface FileNode extends NodeBase { t: 'file'; root: string; g: Group; f: FileChange }
 
 /** URI scheme of diff sides served by SideContent (extension.ts). The path
  *  is the original file's path, so editors pick the right language and
@@ -88,6 +94,11 @@ function agentTooltip(wt: WorktreeModel): vscode.MarkdownString {
   return md;
 }
 
+/** Follow target of a selected node: Current nodes only. */
+function followOf(node: Node): { root: string; id: string } | undefined {
+  return node.t === 'group' && node.g.kind === 'current' ? { root: node.root, id: node.id } : undefined;
+}
+
 const GROUP_ICON: Record<Group['kind'], string> = { commit: 'git-commit', step: 'history', current: 'edit' };
 const C = vscode.TreeItemCollapsibleState;
 
@@ -98,6 +109,7 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
   private readonly subs: vscode.Disposable[] = [];
 
   private models: WorktreeModel[] = [];
+  private outside: SessionModel[] = [];
   private roots: Node[] = [];
   private nodes = new Map<string, Node>();
 
@@ -107,8 +119,8 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
   private seen = new Set<string>();
   /** Node our last click (or keyboard selection) handled. */
   private focusedId: string | undefined;
-  /** Worktree path whose Current node the focus follows. */
-  private follow: string | undefined;
+  /** The Current node the focus follows, and its root. */
+  private follow: { root: string; id: string } | undefined;
   private lastClick = { id: '', at: 0 };
 
   constructor(private mode: ViewMode) {
@@ -131,7 +143,7 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
    *   - click on the focused node → toggle expand/collapse
    *   - click on another node     → focus it and expand it
    *   - click on a Current node   → also turns on follow mode for that
-   *                                 worktree; any other click turns it off.
+   *                                 node; any other click turns it off.
    *  "Focused" is the node our last click handled, not the raw selection:
    *  the selection event can arrive before the command, which would make
    *  every first click look like a second one. */
@@ -141,7 +153,7 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
     const wasFocused = this.focusedId === id;
     this.focusedId = id;
     this.lastClick = { id, at: Date.now() };
-    this.follow = node.t === 'group' && node.g.kind === 'current' ? node.wt : undefined;
+    this.follow = followOf(node);
     if (wasFocused && this.expanded.has(id)) {
       await this.tree.reveal(node, { select: true, focus: true });
       // Acts on the focused row, which reveal just made this one.
@@ -160,26 +172,33 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
       if (this.lastClick.id === node.id && Date.now() - this.lastClick.at < 1000) return;
       if (this.tree.selection[0]?.id !== node.id) return;
       this.focusedId = node.id;
-      this.follow = node.t === 'group' && node.g.kind === 'current' ? node.wt : undefined;
+      this.follow = followOf(node);
     }, 150);
   }
 
   /** New-node state rules, applied on every model update:
    *   - Ids are stable, so VS Code keeps the expansion of known nodes.
    *   - A step or commit seen for the first time starts expanded only if the
-   *     focus follows its worktree's Current node and that node is expanded
-   *     (the work just moved out of it); otherwise collapsed. Worktrees,
-   *     Current and folders start expanded.
+   *     focus follows a Current node of the same root and that node is
+   *     expanded (the work just moved out of it); otherwise collapsed.
+   *     Worktrees, sessions, Current and folders start expanded.
    *   - In follow mode, Current is revealed again after the refresh, so the
-   *     focus stays on the newest work while nodes are added above it. */
-  setModel(models: WorktreeModel[]): void {
+   *     focus stays on the newest work while nodes are added above it. A
+   *     session's Current that vanished (its worktree no longer splits)
+   *     hands the follow to the worktree's Current. */
+  setModel(models: WorktreeModel[], outside: SessionModel[]): void {
     this.models = models;
+    this.outside = outside;
     this.rebuild();
     if (this.follow) {
-      const cur = this.nodes.get(`cur:${this.follow}`);
+      const cur = this.nodes.get(this.follow.id) ?? this.nodes.get(`cur:${this.follow.root}`);
+      if (!cur) {
+        this.follow = undefined;
+        return;
+      }
+      this.follow.id = cur.id;
       // A reveal racing the next refresh may reject: the next one retries.
-      if (cur) this.tree.reveal(cur, { select: true, focus: false }).then(undefined, () => {});
-      else this.follow = undefined;
+      this.tree.reveal(cur, { select: true, focus: false }).then(undefined, () => {});
     }
   }
 
@@ -192,7 +211,7 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
 
   /** The real file of a file row. */
   openFile(node: FileNode): Thenable<unknown> {
-    return vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path.join(node.wt, node.f.path)));
+    return vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path.join(node.root, node.f.path)));
   }
 
   getTreeItem(n: Node): vscode.TreeItem {
@@ -210,6 +229,21 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
         item.contextValue = 'worktree';
         item.command = click;
         break;
+      case 'out':
+        item = new vscode.TreeItem('Outside worktrees', state);
+        item.tooltip = 'Recent work of active sessions on files under no worktree.';
+        item.iconPath = new vscode.ThemeIcon('file-directory');
+        item.contextValue = 'outside';
+        item.command = click;
+        break;
+      case 'session':
+        item = new vscode.TreeItem(n.s.label, state);
+        item.description = n.s.description;
+        item.tooltip = n.s.tooltip;
+        item.iconPath = new vscode.ThemeIcon('sparkle');
+        item.contextValue = 'session';
+        item.command = click;
+        break;
       case 'group':
         item = new vscode.TreeItem(n.g.label, state);
         item.description = n.g.description;
@@ -221,12 +255,12 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
       case 'dir':
         item = new vscode.TreeItem(n.name, state);
         item.iconPath = vscode.ThemeIcon.Folder;
-        item.resourceUri = vscode.Uri.from({ scheme: ROW_SCHEME, path: path.join(n.wt, n.rel) });
+        item.resourceUri = vscode.Uri.from({ scheme: ROW_SCHEME, path: path.join(n.root, n.rel) });
         item.contextValue = 'folder';
         item.command = click;
         break;
       case 'file': {
-        const abs = path.join(n.wt, n.f.path);
+        const abs = path.join(n.root, n.f.path);
         item = new vscode.TreeItem(vscode.Uri.from({ scheme: ROW_SCHEME, path: abs, query: n.f.status }), state);
         item.iconPath = vscode.ThemeIcon.File;
         const dir = path.posix.dirname(n.f.path);
@@ -236,7 +270,7 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
         const title = `${path.basename(n.f.path)} (${n.g.kind === 'commit' ? n.g.description.slice(0, 7) : n.g.label.slice(0, 40)})`;
         item.command = {
           command: 'vscode.diff', title: 'Open Changes',
-          arguments: [sideUri(n.wt, n.f, n.f.left), sideUri(n.wt, n.f, n.f.right), title, { preview: true }],
+          arguments: [sideUri(n.root, n.f, n.f.left), sideUri(n.root, n.f, n.f.right), title, { preview: true }],
         };
         break;
       }
@@ -269,25 +303,44 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
       if (!this.seen.has(n.id) && initiallyExpanded) this.expanded.add(n.id);
       return n;
     };
+    // A group with its file rows. `expandNew` is read before any new group
+    // id is registered: the state the followed Current had when the work
+    // moved out of it.
+    const addGroup = (g: Group, parent: Node, root: string, expandNew: boolean): GroupNode => {
+      const gn = add<GroupNode>({ t: 'group', id: g.id, parent, children: [], root, g }, g.kind === 'current' || expandNew);
+      // Mode is part of file and folder ids: rows of the other mode are
+      // different nodes, and must not inherit their state.
+      const fid = (f: FileChange) => `f:${this.mode}:${g.id}:${f.path}`;
+      const mk = (f: FileChange, par: Node) => add<FileNode>({ t: 'file', id: fid(f), parent: par, children: [], root, g, f }, false);
+      const mkDir = (name: string, relDir: string, par: Node) =>
+        add<DirNode>({ t: 'dir', id: `d:${this.mode}:${g.id}:${relDir}`, parent: par, children: [], root, name, rel: relDir }, true);
+      gn.children = this.mode === 'list' ? g.files.map((f) => mk(f, gn)) : folderTree(g.files, mk, mkDir, gn);
+      return gn;
+    };
+    const addSession = (s: SessionModel, parent: Node, root: string, expandNew: boolean): SessionNode => {
+      const sn = add<SessionNode>({ t: 'session', id: s.id, parent, children: [], s }, true);
+      sn.children = s.groups.map((g) => addGroup(g, sn, root, expandNew));
+      return sn;
+    };
+    const expandNewIn = (root: string) => !!this.follow && this.follow.root === root && this.expanded.has(this.follow.id);
+
     const roots: Node[] = [];
     for (const m of this.models) {
       const wt = m.info.path;
       const w = add<WtNode>({ t: 'wt', id: `wt:${wt}`, parent: undefined, children: [], wt: m }, true);
-      // Read before any new group id is registered: the state Current had
-      // when the work moved out of it.
-      const expandNew = this.follow === wt && this.expanded.has(`cur:${wt}`);
-      for (const g of m.groups) {
-        const gn = add<GroupNode>({ t: 'group', id: g.id, parent: w, children: [], wt, g }, g.kind === 'current' || expandNew);
-        // Mode is part of file and folder ids: rows of the other mode are
-        // different nodes, and must not inherit their state.
-        const fid = (f: FileChange) => `f:${this.mode}:${g.id}:${f.path}`;
-        const mk = (f: FileChange, parent: Node) => add<FileNode>({ t: 'file', id: fid(f), parent, children: [], wt, g, f }, false);
-        const mkDir = (name: string, relDir: string, parent: Node) =>
-          add<DirNode>({ t: 'dir', id: `d:${this.mode}:${g.id}:${relDir}`, parent, children: [], wt, name, rel: relDir }, true);
-        gn.children = this.mode === 'list' ? g.files.map((f) => mk(f, gn)) : folderTree(g.files, mk, mkDir, gn);
-        w.children.push(gn);
-      }
+      const expandNew = expandNewIn(wt);
+      w.children = [
+        ...m.groups.map((g) => addGroup(g, w, wt, expandNew)),
+        ...m.sessions.map((s) => addSession(s, w, wt, expandNew)),
+        addGroup(m.current, w, wt, expandNew),
+      ];
       roots.push(w);
+    }
+    if (this.outside.length) {
+      const o = add<OutNode>({ t: 'out', id: 'out', parent: undefined, children: [] }, true);
+      const expandNew = expandNewIn(OUTSIDE_ROOT);
+      o.children = this.outside.map((s) => addSession(s, o, OUTSIDE_ROOT, expandNew));
+      roots.push(o);
     }
     // Forget state of vanished nodes, so a reappearing id starts fresh.
     for (const id of this.expanded) if (!seen.has(id)) this.expanded.delete(id);

@@ -22,7 +22,7 @@
 //   So turn k's "before" state = snapshot k + deltas of k, and its "after"
 //   state = snapshot k+1 of the same session (without the deltas of k+1,
 //   which belong to files first touched in turn k+1). The newest turn has no
-//   "after" yet: its work shows under the worktree's Current node.
+//   "after" yet: its work shows under a Current node.
 //
 // Every project dir is scanned, because a session is filed under the dir it
 // started in, not under the files it edits (/add-dir, absolute paths). A
