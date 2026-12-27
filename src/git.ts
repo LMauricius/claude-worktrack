@@ -86,6 +86,7 @@ export interface CommitInfo {
 export interface DirtyFile {
   status: FileStatus;
   headBlob: string;       // '' when the path is not in HEAD
+  indexBlob: string;      // '' when the path is not in the index (stage 0)
   oldPath?: string;
 }
 
@@ -117,13 +118,17 @@ export async function listWorktrees(repo: string): Promise<WorktreeInfo[]> {
 }
 
 /** Commits reachable from `head` but not from `base`, newest first, each with
- *  its first-parent name-status. One `git log` call. */
-export async function unmergedCommits(cwd: string, base: string, head: string): Promise<CommitInfo[]> {
+ *  its first-parent name-status. One `git log` call. With `hideCherryPicked`,
+ *  commits whose patch-id equals one on `base` since the fork point are left
+ *  out (`--cherry-pick --right-only` over `base...head`); merges have no
+ *  patch-id and always stay. */
+export async function unmergedCommits(cwd: string, base: string, head: string, hideCherryPicked: boolean): Promise<CommitInfo[]> {
   if (!head || !base) return [];
+  const range = hideCherryPicked ? ['--cherry-pick', '--right-only', `${base}...${head}`] : [`${base}..${head}`];
   const out = await git(cwd, [
     'log', '-z', '--name-status', '-M', '--diff-merges=first-parent', '--no-color',
     '--format=%x1e%H%x00%P%x00%ct%x00%s%x00%(trailers:only,unfold,separator=%x1f)%x00',
-    `${base}..${head}`, '--',
+    ...range, '--',
   ]);
   const commits: CommitInfo[] = [];
   // Record: \x1e H \0 P \0 ct \0 s \0 trailers \0, then "\0\n" and the
@@ -174,16 +179,19 @@ export async function dirtyFiles(cwd: string): Promise<Map<string, DirtyFile>> {
     // "1 XY sub mH mI mW hH hI path" (path may contain spaces: split 8 times).
     if (t.startsWith('1 ')) {
       const p = splitN(t, 9);
-      const xy = p[1]!, hH = p[6]!;
+      const xy = p[1]!, hH = p[6]!, hI = p[7]!;
       const headBlob = ZERO.test(hH) ? '' : hH;
       const status: FileStatus = !headBlob ? 'A' : xy.includes('D') ? 'D' : 'M';
-      map.set(p[8]!, { status, headBlob });
+      map.set(p[8]!, { status, headBlob, indexBlob: ZERO.test(hI) ? '' : hI });
     } else if (t.startsWith('u ')) {
       // Unmerged: "u XY sub m1 m2 m3 mW h1 h2 h3 path". HEAD's blob is not
       // given; '' makes the file count as changed, which it is.
-      map.set(splitN(t, 11)[10]!, { status: 'M', headBlob: '' });
+      map.set(splitN(t, 11)[10]!, { status: 'M', headBlob: '', indexBlob: '' });
     } else if (t.startsWith('? ')) {
-      map.set(t.slice(2), { status: 'A', headBlob: '' });
+      // A path removed from the index but kept on disk (`git rm --cached`)
+      // is reported twice, "1 D." first: keep that entry's HEAD blob.
+      const p = t.slice(2);
+      if (!map.has(p)) map.set(p, { status: 'A', headBlob: '', indexBlob: '' });
     }
     // "2 ..." (renames) cannot occur with --no-renames; "!" is ignored files.
   }
@@ -234,11 +242,12 @@ export async function headTime(cwd: string): Promise<number> {
   }
 }
 
-/** Content of `rev:path`, empty when it does not exist. Backs the diff
- *  editor's sides for commits and HEAD. */
-export async function show(cwd: string, rev: string, path: string): Promise<Buffer> {
+/** Content of the blob named `obj` (`rev:path` or a blob id), empty when it
+ *  does not exist. Backs the diff editor's sides for commits, HEAD and the
+ *  index. */
+export async function show(cwd: string, obj: string): Promise<Buffer> {
   try {
-    return await gitRaw(cwd, ['cat-file', 'blob', `${rev}:${path}`]);
+    return await gitRaw(cwd, ['cat-file', 'blob', obj]);
   } catch {
     return Buffer.alloc(0);
   }

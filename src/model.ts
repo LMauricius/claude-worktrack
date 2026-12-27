@@ -70,7 +70,7 @@ function clock(ms: number): string {
 
 /** Where one side of a diff comes from. */
 export type Side =
-  | { k: 'git'; rev: string; path: string }   // worktree-relative path in rev
+  | { k: 'git'; obj: string; path: string }   // blob `rev:path` or blob id; path names the URI
   | { k: 'backup'; file: string }             // checkpoint backup file
   | { k: 'disk' }                             // the real file (editable)
   | { k: 'none' };                            // file absent on this side
@@ -103,6 +103,8 @@ export interface WorktreeModel {
 export interface BuildInput {
   info: WorktreeInfo;
   base: string;                       // ref of the main branch
+  hideCherryPicked: boolean;          // drop commits whose patch is already on base
+  hideStaged: boolean;                // staged content counts as committed
   worktreePaths: readonly string[];   // all worktrees, for path ownership
   checkpoints: Map<string, Checkpoint[]>;
   agents: Agent[];
@@ -121,7 +123,7 @@ export async function buildWorktree(inp: BuildInput): Promise<WorktreeModel> {
 
   // --- Git state: unmerged commits, dirty files, HEAD time ---
   const [commits, dirty, hTime] = await Promise.all([
-    unmergedCommits(wt, inp.base, info.head).catch(() => [] as CommitInfo[]),
+    unmergedCommits(wt, inp.base, info.head, inp.hideCherryPicked).catch(() => [] as CommitInfo[]),
     dirtyFiles(wt).catch(() => new Map<string, DirtyFile>()),
     headTime(wt),
   ]);
@@ -154,7 +156,12 @@ export async function buildWorktree(inp: BuildInput): Promise<WorktreeModel> {
   const heads = missing.size ? await headBlobs(wt, [...missing]) : new Map<string, string>();
   const notInHead = [...missing].filter((p) => !heads.has(p));
   const ignored = notInHead.length ? await ignoredPaths(wt, notInHead) : new Set<string>();
-  const headOf = (p: string): string => dirty.get(p)?.headBlob ?? heads.get(p) ?? '';
+  // The baseline: HEAD's blob, or the index's with hideStaged. A path git
+  // status did not report has index == HEAD.
+  const baseOf = (p: string): string => {
+    const d = dirty.get(p);
+    return (d ? (inp.hideStaged ? d.indexBlob : d.headBlob) : heads.get(p)) ?? '';
+  };
 
   // --- Steps ---
   // A file stays in a step only if its post-step content is not HEAD's
@@ -168,7 +175,7 @@ export async function buildWorktree(inp: BuildInput): Promise<WorktreeModel> {
     const files: FileChange[] = [];
     r.files.forEach((f, i) => {
       const blob = hashed[i];
-      if (blob === undefined || blob === headOf(f.rel) || ignored.has(f.rel)) return;   // unreadable backup, in HEAD, or ignored
+      if (blob === undefined || blob === baseOf(f.rel) || ignored.has(f.rel)) return;   // unreadable backup, in baseline, or ignored
       const right: Side = f.after.file ? { k: 'backup', file: f.after.file } : NONE;
       const left: Side = f.before?.file ? { k: 'backup', file: f.before.file } : NONE;
       files.push({ path: f.rel, status: left.k === 'none' ? 'A' : right.k === 'none' ? 'D' : 'M', left, right });
@@ -198,12 +205,12 @@ export async function buildWorktree(inp: BuildInput): Promise<WorktreeModel> {
     const now = disk[i];
     if (now === undefined) return;
     const lk = lastKnown.get(p);
-    const head = headOf(p);
-    const baseBlob = lk ? lk.blob : head;
+    const baseBlob = lk ? lk.blob : baseOf(p);
     if (now === baseBlob) return;
-    // HEAD's sha, not "HEAD": VS Code caches virtual documents by URI, so a
-    // symbolic rev would keep showing the old content after a commit.
-    const left: Side = lk ? lk.side : head ? { k: 'git', rev: info.head, path: p } : NONE;
+    // The blob id, not "HEAD:path" or ":path": VS Code caches virtual
+    // documents by URI, so a symbolic name would keep showing old content
+    // after a commit or a new `git add`.
+    const left: Side = lk ? lk.side : baseBlob ? { k: 'git', obj: baseBlob, path: p } : NONE;
     curFiles.push({ path: p, status: !baseBlob ? 'A' : !now ? 'D' : 'M', left, right: now ? { k: 'disk' } : NONE });
   });
   const current: Group = {
@@ -230,8 +237,8 @@ export async function buildWorktree(inp: BuildInput): Promise<WorktreeModel> {
       files: sortFiles(c.changes.map((ch) => ({
         path: ch.path,
         status: ch.status,
-        left: ch.status === 'A' || !c.parent ? NONE : { k: 'git', rev: c.parent, path: ch.oldPath ?? ch.path },
-        right: ch.status === 'D' ? NONE : { k: 'git', rev: c.sha, path: ch.path },
+        left: ch.status === 'A' || !c.parent ? NONE : { k: 'git', obj: `${c.parent}:${ch.oldPath ?? ch.path}`, path: ch.oldPath ?? ch.path },
+        right: ch.status === 'D' ? NONE : { k: 'git', obj: `${c.sha}:${ch.path}`, path: ch.path },
       }))),
     };
   });

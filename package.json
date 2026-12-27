@@ -49,6 +49,16 @@
           "default": "",
           "description": "Branch that counts as the main repository. Empty means the branch checked out in the main worktree."
         },
+        "worktrack.hideCherryPicked": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hide unmerged commits whose changes were already cherry-picked into the main branch."
+        },
+        "worktrack.hideStaged": {
+          "type": "boolean",
+          "default": true,
+          "description": "Treat staged changes as committed: Current and steps are compared with the index instead of HEAD."
+        },
         "worktrack.agents": {
           "type": "string",
           "enum": ["live", "recent", "all"],

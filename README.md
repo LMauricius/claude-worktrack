@@ -37,7 +37,7 @@ flowchart TD
 
 **Worktrees** come from `git worktree list`, with the main checkout first. Agents working in a worktree appear next to its name: `●` marks a busy session, `○` an idle one. The tooltip lists each agent with its type, task and last activity.
 
-**Commits** are those reachable from the worktree's HEAD but not from the main branch, oldest first. If a commit carries a `Claude-Agent` trailer, its value appears beside the short hash.
+**Commits** are those reachable from the worktree's HEAD but not from the main branch, oldest first. Commits whose changes were already cherry-picked into the main branch are hidden by default. If a commit carries a `Claude-Agent` trailer, its value appears beside the short hash.
 
 **Steps** are Claude Code's undo checkpoints, the same points that `/rewind` restores. Each submitted prompt starts a checkpoint, so one step covers the file edits of one prompt. A step is listed while its result is not yet in HEAD. Once the work is committed, the step disappears and the commit takes its place.
 
@@ -60,6 +60,8 @@ Clicking a file opens its diff. The **Open File** button on a row opens the file
 |---|---|---|
 | `worktrack.viewMode` | `list` | Show changed files as a flat `list` or as a folder `tree`. |
 | `worktrack.baseBranch` | empty | The branch that counts as the main repository. When empty, it is the branch checked out in the main worktree. |
+| `worktrack.hideCherryPicked` | `true` | Hide commits whose patch already exists in the main branch (as found by `git log --cherry-pick`). Merge commits are always shown. |
+| `worktrack.hideStaged` | `true` | Treat staged changes as committed. Steps and Current are compared with the index instead of HEAD, so only unstaged work is shown. |
 | `worktrack.agents` | `recent` | Which agents are listed: `live` (running only), `recent` (running, or active within `recentMinutes`) or `all`. |
 | `worktrack.recentMinutes` | `60` | The activity window for `recent`. |
 | `worktrack.claudeConfigDir` | empty | The Claude Code configuration directory. When empty, it is `$CLAUDE_CONFIG_DIR`, or else `~/.claude`. Takes effect after a window reload. |

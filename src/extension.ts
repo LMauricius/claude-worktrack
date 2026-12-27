@@ -56,8 +56,8 @@ class SideContent implements vscode.TextDocumentContentProvider {
 
   async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
     const q = JSON.parse(uri.query || '{}');
-    if (q.k === 'git' && typeof q.cwd === 'string' && typeof q.rev === 'string' && typeof q.path === 'string') {
-      return (await show(q.cwd, q.rev, q.path)).toString('utf8');
+    if (q.k === 'git' && typeof q.cwd === 'string' && typeof q.obj === 'string') {
+      return (await show(q.cwd, q.obj)).toString('utf8');
     }
     if (q.k === 'backup' && typeof q.file === 'string') {
       const file = path.resolve(q.file);
@@ -176,8 +176,10 @@ async function start(ctx: vscode.ExtensionContext, out: vscode.OutputChannel): P
     const checkpoints = index.checkpoints();
     const filter = cfg().get<AgentFilter>('agents') ?? 'recent';
     const recentMs = (cfg().get<number>('recentMinutes') ?? 60) * 60_000;
+    const hideCherryPicked = cfg().get<boolean>('hideCherryPicked') ?? true;
+    const hideStaged = cfg().get<boolean>('hideStaged') ?? true;
     const models = await Promise.all(wts.map((info) => buildWorktree({
-      info, base, worktreePaths: paths, checkpoints,
+      info, base, hideCherryPicked, hideStaged, worktreePaths: paths, checkpoints,
       agents: index.agents(info.path, filter, recentMs),
       sessionLabel: (id) => index.sessionLabel(id),
     })));

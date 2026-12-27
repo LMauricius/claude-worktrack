@@ -28,7 +28,7 @@ function sideUri(wt: string, f: FileChange, side: Side): vscode.Uri {
   const abs = path.join(wt, f.path);
   switch (side.k) {
     case 'disk': return vscode.Uri.file(abs);
-    case 'git': return vscode.Uri.from({ scheme: SIDE_SCHEME, path: path.join(wt, side.path), query: JSON.stringify({ k: 'git', cwd: wt, rev: side.rev, path: side.path }) });
+    case 'git': return vscode.Uri.from({ scheme: SIDE_SCHEME, path: path.join(wt, side.path), query: JSON.stringify({ k: 'git', cwd: wt, obj: side.obj }) });
     case 'backup': return vscode.Uri.from({ scheme: SIDE_SCHEME, path: abs, query: JSON.stringify({ k: 'backup', file: side.file }) });
     case 'none': return vscode.Uri.from({ scheme: SIDE_SCHEME, path: abs, query: JSON.stringify({ k: 'none' }) });
   }
