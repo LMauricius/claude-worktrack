@@ -73,4 +73,4 @@ Clicking a file opens its diff. The **Open File** button on a row opens the file
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+GPL-3.0. See the `LICENSE` file.
