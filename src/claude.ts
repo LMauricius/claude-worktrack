@@ -3,8 +3,8 @@
 //
 // Sources (all internal Claude Code formats, so every parser tolerates
 // missing fields and unknown line types):
-//   <config>/projects/<enc(cwd)>/<session>.jsonl                 main session transcript
-//   <config>/projects/<enc(cwd)>/<session>/subagents/agent-<id>.jsonl (+ .meta.json)
+//   <config>/projects/<dir>/<session>.jsonl                      main session transcript
+//   <config>/projects/<dir>/<session>/subagents/agent-<id>.jsonl (+ .meta.json)
 //   <config>/file-history/<session>/<hash>@v<n>                  checkpoint backups
 //   <config>/sessions/<pid>.json                                 live sessions (status, name)
 //
@@ -23,25 +23,14 @@
 //   state = snapshot k+1 of the same session (without the deltas of k+1,
 //   which belong to files first touched in turn k+1). The newest turn has no
 //   "after" yet: its work shows under the worktree's Current node.
+//
+// Every project dir is scanned, because a session is filed under the dir it
+// started in, not under the files it edits (/add-dir, absolute paths). A
+// session is tied to a worktree when its cwd lies there or one of its
+// checkpoints tracks a file there; untied sessions are parsed (so their
+// tails stay incremental) but never reported.
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-
-/** enc(cwd) as Claude Code names project dirs: every char outside [A-Za-z0-9]
- *  becomes '-'. Why: locate a worktree's transcripts without scanning all
- *  projects. Claude Code truncates long names and appends a hash, so only
- *  the first 200 chars are compared (see projectDirMatches). */
-export function projectDirName(cwd: string): string {
-  return cwd.replace(/[^A-Za-z0-9]/g, '-');
-}
-
-/** Does project dir `name` belong to cwd `enc` or a directory below it?
- *  Why: sessions started in a subdirectory get their own project dir.
- *  Sibling paths like "repo-old" also match; harmless, since agents and
- *  files are assigned by real path afterwards. */
-function projectDirMatches(name: string, enc: string): boolean {
-  const e = enc.slice(0, 200);
-  return name === e || name.startsWith(e + '-') || (enc.length > 200 && name.startsWith(e));
-}
 
 /** The worktree that owns `p`: longest root that equals p or contains it.
  *  Why: linked worktrees often live inside the main one
@@ -217,24 +206,23 @@ export class ClaudeIndex {
   private subs = new Map<string, SubState>();           // by transcript path
   private registry = new Map<string, RegEntry>();       // by session id
   private roots: string[] = [];
-  private dirs: string[] = [];
+  /** Session id → worktrees it is tied to; only tied sessions appear here. */
+  private tied = new Map<string, Set<string>>();
+  /** Ids of all parsed sessions, tied or not. */
+  private known = new Set<string>();
 
   constructor(private readonly configDir: string) {}
 
-  /** Rescan the project dirs of the given worktree paths (main transcripts +
-   *  subagents) and the session registry. */
+  /** Rescan all transcripts (main + subagents), the session registry, and
+   *  which sessions are tied to which of the given worktrees. */
   async update(worktreePaths: string[]): Promise<void> {
     this.roots = worktreePaths;
     const projects = path.join(this.configDir, 'projects');
-
-    // --- Project dirs of the worktrees (and their subdirectories) ---
-    const encs = worktreePaths.map(projectDirName);
-    const names = await fs.readdir(projects).catch(() => [] as string[]);
-    this.dirs = names.filter((n) => encs.some((e) => projectDirMatches(n, e))).map((n) => path.join(projects, n));
+    const dirs = (await fs.readdir(projects).catch(() => [] as string[])).map((n) => path.join(projects, n));
 
     // --- Transcripts ---
     const seen = new Set<string>();
-    await Promise.all(this.dirs.map(async (dir) => {
+    await Promise.all(dirs.map(async (dir) => {
       const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
       await Promise.all(entries.map(async (e) => {
         if (e.isFile() && e.name.endsWith('.jsonl')) {
@@ -280,17 +268,48 @@ export class ClaudeIndex {
       } catch { /* being rewritten: next update */ }
     }));
     this.registry = reg;
+
+    // --- Ties: cwd, then every checkpointed path ---
+    const tied = new Map<string, Set<string>>();
+    this.known = new Set();
+    for (const s of this.sessions.values()) {
+      this.known.add(s.sessionId);
+      const set = new Set<string>();
+      const own = ownerOf(reg.get(s.sessionId)?.cwd || s.cwd, worktreePaths);
+      if (own) set.add(own);
+      for (const cp of this.sessionCheckpoints(s)) {
+        for (const p of cp.before.keys()) {
+          const o = ownerOf(p, worktreePaths);
+          if (o) set.add(o);
+        }
+      }
+      if (set.size) tied.set(s.sessionId, set);
+    }
+    this.tied = tied;
   }
 
-  /** Agents whose cwd lies in `worktreePath` (longest-prefix match among the
-   *  worktrees of the last update), filtered by `filter`. Busy first. */
+  /** Watch filter for `<projects>/<dir>/<session>…` paths: events of a
+   *  session that is known and untied are ignored, so busy sessions in other
+   *  projects do not cause rebuilds. A session that ties itself later (by
+   *  editing a worktree file) is picked up by the next unfiltered event or
+   *  the periodic poll. */
+  isRelevant(relPath: string): boolean {
+    const part = relPath.split(path.sep)[1];
+    if (!part) return true;
+    const sid = part.endsWith('.jsonl') ? part.slice(0, -6) : part;
+    return this.tied.has(sid) || !this.known.has(sid);
+  }
+
+  /** Agents tied to `worktreePath`, filtered by `filter`. Busy first.
+   *  Sessions: tied by cwd or by edited files. Subagents: by cwd (their
+   *  edits are checkpointed in the parent session, if at all). */
   agents(worktreePath: string, filter: AgentFilter, recentMs: number): Agent[] {
     const list: Agent[] = [];
     const now = Date.now();
     for (const s of this.sessions.values()) {
       const r = this.registry.get(s.sessionId);
       const cwd = r?.cwd || s.cwd;
-      if (ownerOf(cwd, this.roots) !== worktreePath) continue;
+      if (!this.tied.get(s.sessionId)?.has(worktreePath)) continue;
       list.push({
         id: s.sessionId, sessionId: s.sessionId, kind: 'session',
         name: this.sessionLabel(s.sessionId), description: '', cwd,
@@ -319,36 +338,36 @@ export class ClaudeIndex {
     return sessionId.slice(0, 8);
   }
 
-  /** All checkpoints of all sessions, per session in time order. Files are
-   *  assigned to worktrees later by path (a session may edit outside cwd). */
+  /** Checkpoints of the tied sessions, per session in time order. Files are
+   *  assigned to worktrees later by path. */
   checkpoints(): Map<string, Checkpoint[]> {
     const map = new Map<string, Checkpoint[]>();
     for (const s of this.sessions.values()) {
-      if (!s.order.length) continue;
-      s.cache ??= s.order.map((id) => {
-        const snap = s.snaps.get(id)!;
-        const abs = (p: string) => (path.isAbsolute(p) ? p : s.cwd ? path.join(s.cwd, p) : '');
-        const snapshot = new Map<string, Backup>();
-        for (const [p, b] of snap.backups) if (abs(p)) snapshot.set(abs(p), b);
-        const before = new Map(snapshot);
-        for (const [p, b] of s.deltas.get(id) ?? []) if (abs(p) && !before.has(abs(p))) before.set(abs(p), b);
-        return { sessionId: s.sessionId, messageId: id, time: snap.time, prompt: s.prompts.get(id) ?? '', snapshot, before };
-      });
-      map.set(s.sessionId, s.cache);
+      if (s.order.length && this.tied.has(s.sessionId)) map.set(s.sessionId, this.sessionCheckpoints(s));
     }
     return map;
   }
 
-  /** Paths to watch after an update: the projects dir (new project dirs),
-   *  the matched project dirs (recursive, for subagents) and the registry. */
-  watchRoots(): { flat: string[]; recursive: string[] } {
-    return {
-      flat: [path.join(this.configDir, 'projects'), path.join(this.configDir, 'sessions')],
-      recursive: this.dirs,
-    };
+  /** Paths to watch: the registry dir, and all transcripts (recursive; feed
+   *  events through isRelevant). */
+  watchRoots(): { registry: string; projects: string } {
+    return { registry: path.join(this.configDir, 'sessions'), projects: path.join(this.configDir, 'projects') };
   }
 
   // --- Transcript parsers ---
+
+  /** A session's checkpoints with resolved paths, cached until new lines. */
+  private sessionCheckpoints(s: SessionState): Checkpoint[] {
+    const abs = (p: string) => (path.isAbsolute(p) ? p : s.cwd ? path.join(s.cwd, p) : '');
+    return s.cache ??= s.order.map((id) => {
+      const snap = s.snaps.get(id)!;
+      const snapshot = new Map<string, Backup>();
+      for (const [p, b] of snap.backups) if (abs(p)) snapshot.set(abs(p), b);
+      const before = new Map(snapshot);
+      for (const [p, b] of s.deltas.get(id) ?? []) if (abs(p) && !before.has(abs(p))) before.set(abs(p), b);
+      return { sessionId: s.sessionId, messageId: id, time: snap.time, prompt: s.prompts.get(id) ?? '', snapshot, before };
+    });
+  }
 
   private backup(sessionId: string, raw: any): Backup | undefined {
     if (!raw || typeof raw.version !== 'number') return undefined;

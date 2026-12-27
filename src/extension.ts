@@ -83,36 +83,31 @@ class RowDecorations implements vscode.FileDecorationProvider {
   }
 }
 
-/** Keeps one fs.watch per wanted path and one VS Code watcher per worktree,
- *  diffed against the wanted set after each rebuild (worktrees and project
- *  dirs come and go). A watch that fails or errors is dropped and retried at
- *  the next sync. */
+/** A fixed path watched with fs.watch. `accept` filters events by the
+ *  changed file's path relative to `path` (when the OS reports it). */
+interface WatchSpec { path: string; recursive: boolean; accept?: (rel: string) => boolean }
+
+/** Keeps one fs.watch per WatchSpec and one VS Code watcher per worktree.
+ *  sync() runs after each rebuild: it retries specs whose path was missing
+ *  or whose watch failed, and follows worktrees as they come and go. */
 class Watchers implements vscode.Disposable {
-  private fsw = new Map<string, fs.FSWatcher>();
+  private fsw = new Map<WatchSpec, fs.FSWatcher>();
   private vsw = new Map<string, vscode.FileSystemWatcher>();
 
-  constructor(private readonly onEvent: () => void) {}
+  constructor(private readonly specs: WatchSpec[], private readonly onEvent: () => void) {}
 
-  sync(flat: string[], recursive: string[], trees: string[]): void {
-    const want = new Map<string, boolean>();
-    for (const p of flat) want.set(p, false);
-    for (const p of recursive) want.set(p, true);
-    for (const [key, w] of this.fsw) {
-      if (!want.has(key.slice(2)) || want.get(key.slice(2)) !== (key[0] === 'r')) {
-        w.close();
-        this.fsw.delete(key);
-      }
-    }
-    for (const [p, rec] of want) {
-      const key = `${rec ? 'r' : 'f'}:${p}`;
-      if (this.fsw.has(key)) continue;
+  sync(trees: string[]): void {
+    for (const spec of this.specs) {
+      if (this.fsw.has(spec)) continue;
       try {
-        const w = fs.watch(p, { recursive: rec, persistent: false }, () => this.onEvent());
+        const w = fs.watch(spec.path, { recursive: spec.recursive, persistent: false }, (_e, file) => {
+          if (!spec.accept || !file || spec.accept(file.toString())) this.onEvent();
+        });
         w.on('error', () => {
           w.close();
-          this.fsw.delete(key);
+          this.fsw.delete(spec);
         });
-        this.fsw.set(key, w);
+        this.fsw.set(spec, w);
       } catch { /* missing path: retried at the next sync */ }
     }
 
@@ -188,16 +183,17 @@ async function start(ctx: vscode.ExtensionContext, out: vscode.OutputChannel): P
     })));
     view.setModel(models);
 
-    // Watch roots follow the current worktrees and project dirs.
-    const claude = index.watchRoots();
-    watchers.sync(
-      [common, ...claude.flat],
-      [path.join(common, 'refs'), path.join(common, 'worktrees'), ...claude.recursive],
-      paths,
-    );
+    watchers.sync(paths);
   };
   const trigger = coalesce(() => rebuild().catch((e) => out.appendLine(`rebuild: ${e}`)), 250, 2000);
-  const watchers = new Watchers(trigger);
+  const claude = index.watchRoots();
+  const watchers = new Watchers([
+    { path: common, recursive: false },                       // HEAD, index, packed-refs
+    { path: path.join(common, 'refs'), recursive: true },
+    { path: path.join(common, 'worktrees'), recursive: true }, // linked worktrees' HEAD, index
+    { path: claude.registry, recursive: false },
+    { path: claude.projects, recursive: true, accept: (rel) => index.isRelevant(rel) },
+  ], trigger);
 
   // --- Triggers ---
   // Watchers cover git dirs, Claude data and working trees. The poll is a

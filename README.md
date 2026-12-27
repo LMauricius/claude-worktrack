@@ -43,7 +43,7 @@ flowchart TD
 
 **Current** holds everything else that differs on disk: work since the latest checkpoint, edits made outside Claude, and edits made by shell commands. A session's newest prompt has no closing checkpoint yet, so its work stays in Current until the next prompt is sent.
 
-Files changed inside a worktree belong to that worktree, even when the session that changed them was started elsewhere. Files matched by `.gitignore` are left out.
+A session belongs to a worktree when it was started there or when it edited files there, so sessions started elsewhere (for example with `/add-dir`) are included. Files changed inside a worktree always belong to that worktree. Files matched by `.gitignore` are left out.
 
 Clicking a file opens its diff. The **Open File** button on a row opens the file itself.
 
@@ -68,7 +68,7 @@ Clicking a file opens its diff. The **Open File** button on a row opens the file
 
 - Checkpoints, transcripts and the session registry are internal Claude Code files without a stable format. A Claude Code update may change them; the view then shows less detail until the extension is adapted.
 - Claude Code does not checkpoint edits made through shell commands. Those changes land in the following step, or in Current.
-- Sessions are found through the project directories Claude Code keeps for the repository's paths. A session started in an unrelated directory is not seen, even if it edits files in the repository.
+- The first scan reads every Claude Code transcript on the machine once, which can take a second or two. Later updates read only what was appended.
 - Steps are compared with HEAD using SHA-1 blob ids. In a SHA-256 repository, steps stay listed after they are committed.
 
 ## License
