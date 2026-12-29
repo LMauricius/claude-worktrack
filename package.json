@@ -26,14 +26,27 @@
         "view": "worktrack.view",
         "contents": "The workspace folder is not inside a git repository.",
         "when": "!worktrack.hasRepo"
+      },
+      {
+        "view": "worktrack.view",
+        "contents": "No Claude work to show. Unmerged commits, checkpoints and uncommitted changes of Claude sessions appear here.\n[Open Settings](command:workbench.action.openSettings?%5B%22%40ext%3ALMauricius.claude-worktrack%22%5D)",
+        "when": "worktrack.hasRepo"
       }
     ],
     "commands": [
       { "command": "worktrack.refresh", "title": "Refresh", "category": "Worktrack", "icon": "$(refresh)" },
       { "command": "worktrack.viewAsTree", "title": "View as Tree", "category": "Worktrack", "icon": "$(list-tree)" },
       { "command": "worktrack.viewAsList", "title": "View as List", "category": "Worktrack", "icon": "$(list-flat)" },
+      { "command": "worktrack.showHistory", "title": "Show History", "category": "Worktrack", "icon": "$(history)" },
+      { "command": "worktrack.hideHistory", "title": "Hide History", "category": "Worktrack", "icon": "$(archive)" },
       { "command": "worktrack.click", "title": "Select", "category": "Worktrack" },
-      { "command": "worktrack.openFile", "title": "Open File", "category": "Worktrack", "icon": "$(go-to-file)" }
+      { "command": "worktrack.openFile", "title": "Open File", "category": "Worktrack", "icon": "$(go-to-file)" },
+      { "command": "worktrack.forget", "title": "Forget", "category": "Worktrack", "icon": "$(close)" },
+      { "command": "worktrack.pick", "title": "Cherry-Pick", "category": "Worktrack" },
+      { "command": "worktrack.restore", "title": "Restore", "category": "Worktrack" },
+      { "command": "worktrack.openChanges", "title": "Open Changes", "category": "Worktrack" },
+      { "command": "worktrack.openWorktree", "title": "Open Worktree Window", "category": "Worktrack" },
+      { "command": "worktrack.showSession", "title": "Show Session", "category": "Worktrack" }
     ],
     "configuration": {
       "title": "Claude Worktrack",
@@ -59,6 +72,22 @@
           "default": true,
           "description": "Treat staged changes as committed: Current and steps are compared with the index instead of HEAD."
         },
+        "worktrack.cacheStates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Store file states rebuilt from Claude's transcripts (the content between two work units of one prompt) in the extension's storage folder. When off, they are rebuilt from the transcripts each time a diff opens, which uses no disk space but opens diffs more slowly."
+        },
+        "worktrack.goneDays": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 0,
+          "description": "List Claude's work that is no longer on disk and was never committed (stashed, discarded or reverted) for this many days after it was made. 0 turns it off."
+        },
+        "worktrack.history": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show a History section in each worktree: every turn within worktrack.goneDays with the changes Claude Code recorded for it, as they would apply to the staged content. Turns whose changes are staged already are hidden. Cherry-Pick stages a turn's changes into the index only."
+        },
         "worktrack.agents": {
           "type": "string",
           "enum": ["live", "recent", "all"],
@@ -76,16 +105,6 @@
           "minimum": 1,
           "description": "Activity window, in minutes, for worktrack.agents set to recent."
         },
-        "worktrack.stepNames": {
-          "type": "string",
-          "enum": ["local", "claude"],
-          "enumDescriptions": [
-            "Name steps from the turn's plan, its single task, or its prompt, without leaving the machine.",
-            "Ask Claude Code (claude -p, Haiku) for a git commit subject per completed step. Sends the prompt line and the changed paths, never file contents. Names are cached."
-          ],
-          "default": "local",
-          "description": "How steps are named."
-        },
         "worktrack.claudeConfigDir": {
           "type": "string",
           "default": "",
@@ -97,14 +116,30 @@
       "view/title": [
         { "command": "worktrack.viewAsTree", "when": "view == worktrack.view && config.worktrack.viewMode == list", "group": "navigation@1" },
         { "command": "worktrack.viewAsList", "when": "view == worktrack.view && config.worktrack.viewMode == tree", "group": "navigation@1" },
-        { "command": "worktrack.refresh", "when": "view == worktrack.view", "group": "navigation@2" }
+        { "command": "worktrack.showHistory", "when": "view == worktrack.view && !config.worktrack.history", "group": "navigation@2" },
+        { "command": "worktrack.hideHistory", "when": "view == worktrack.view && config.worktrack.history", "group": "navigation@2" },
+        { "command": "worktrack.refresh", "when": "view == worktrack.view", "group": "navigation@3" }
       ],
       "view/item/context": [
-        { "command": "worktrack.openFile", "when": "view == worktrack.view && viewItem == file", "group": "inline" }
+        { "command": "worktrack.openFile", "when": "view == worktrack.view && viewItem =~ /^file/", "group": "inline" },
+        { "command": "worktrack.forget", "when": "view == worktrack.view && viewItem =~ /^(gone|file\\.gone)$/", "group": "inline" },
+        { "command": "worktrack.pick", "when": "view == worktrack.view && viewItem =~ /^(commit|step|local|current|session|message|unit|worktree|history)$/", "group": "1_pick@1" },
+        { "command": "worktrack.restore", "when": "view == worktrack.view && viewItem == gone", "group": "1_pick@1" },
+        { "command": "worktrack.forget", "when": "view == worktrack.view && viewItem =~ /^(gone|file\\.gone)$/", "group": "1_pick@2" },
+        { "command": "worktrack.openChanges", "when": "view == worktrack.view && viewItem =~ /^file/", "group": "2_open@1" },
+        { "command": "worktrack.openFile", "when": "view == worktrack.view && viewItem =~ /^file/", "group": "2_open@2" },
+        { "command": "worktrack.openWorktree", "when": "view == worktrack.view && viewItem == worktree", "group": "2_open@1" },
+        { "command": "worktrack.showSession", "when": "view == worktrack.view && viewItem =~ /^session/", "group": "2_open@1" }
       ],
       "commandPalette": [
         { "command": "worktrack.click", "when": "false" },
-        { "command": "worktrack.openFile", "when": "false" }
+        { "command": "worktrack.openFile", "when": "false" },
+        { "command": "worktrack.forget", "when": "false" },
+        { "command": "worktrack.pick", "when": "false" },
+        { "command": "worktrack.restore", "when": "false" },
+        { "command": "worktrack.openChanges", "when": "false" },
+        { "command": "worktrack.openWorktree", "when": "false" },
+        { "command": "worktrack.showSession", "when": "false" }
       ]
     }
   },

@@ -1,28 +1,35 @@
 // Git access. Every call is one `git` process with -z output, parsed here;
-// nothing else in the extension spawns git.
+// nothing else in the extension spawns git. Only the cherry-pick primitives
+// at the end write (objects, and the index of the target worktree).
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 
 /** Run git and return stdout. Why: single place for maxBuffer, env and error
  *  handling. LC_ALL=C keeps messages stable; GIT_OPTIONAL_LOCKS=0 stops
  *  `git status` from writing the index (we poll it while agents commit). */
-export function git(cwd: string, args: string[], input?: string): Promise<string> {
+export function git(cwd: string, args: string[], input?: string | Buffer): Promise<string> {
   return gitRaw(cwd, args, input).then((b) => b.toString('utf8'));
 }
 
 /** Same as git(), but raw bytes. Why: file contents for the diff editor must
  *  not be split mid-character before the caller decodes them. `input` goes
- *  to stdin (for --stdin commands); without it stdin is closed at once. */
-export function gitRaw(cwd: string, args: string[], input?: string): Promise<Buffer> {
+ *  to stdin (for --stdin commands); without it stdin is closed at once.
+ *  `env` adds variables (GIT_INDEX_FILE for a temporary index). */
+export function gitRaw(cwd: string, args: string[], input?: string | Buffer, env?: Record<string, string>): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       'git', args,
       {
         cwd, encoding: 'buffer', maxBuffer: 256 << 20,
-        env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0' },
+        env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', ...env },
       },
       (err, stdout, stderr) => {
-        if (err) reject(new Error(`git ${args[0]}: ${stderr.toString().trim() || err.message}`));
+        // `code` is the exit status (a number), or a spawn error name;
+        // stdout stays attached for commands that report through it.
+        if (err) reject(Object.assign(new Error(`git ${args[0]}: ${stderr.toString().trim() || err.message}`), { code: err.code, stdout }));
         else resolve(stdout);
       },
     );
@@ -33,6 +40,18 @@ export function gitRaw(cwd: string, args: string[], input?: string): Promise<Buf
     if (input === undefined) child.stdin?.end();
     else child.stdin?.end(input);
   });
+}
+
+/** Run git and resolve with its exit code, stdout and error message instead
+ *  of rejecting. Why: merge-file reports conflicts through the exit code,
+ *  with the result still on stdout. */
+function gitCode(cwd: string, args: string[]): Promise<{ code: number; out: Buffer; msg: string }> {
+  return gitRaw(cwd, args).then(
+    (out) => ({ code: 0, out, msg: '' }),
+    (e: Error & { code?: unknown; stdout?: Buffer }) => ({
+      code: typeof e.code === 'number' ? e.code : -1, out: e.stdout ?? Buffer.alloc(0), msg: e.message,
+    }),
+  );
 }
 
 /** Blob id of `content`, computed like `git hash-object`. Why: lets us test
@@ -79,7 +98,7 @@ export interface CommitInfo {
   parent: string;         // first parent ('' for a root commit); diff left side
   subject: string;
   time: number;           // committer time, epoch ms
-  trailers: Record<string, string>;  // Claude-Session, Claude-Agent, ... when present; repeated keys joined by ', '
+  trailers: Record<string, string>;  // Claude-Session, Claude-Agent, ... when present
   changes: PathChange[];
 }
 
@@ -145,10 +164,7 @@ export async function unmergedCommits(cwd: string, base: string, head: string, h
     const trailers: Record<string, string> = {};
     for (const t of f[4]!.split('\x1f')) {
       const c = t.indexOf(':');
-      if (c <= 0) continue;
-      // Keys may repeat (several Co-Authored-By): keep every value.
-      const k = t.slice(0, c).trim(), v = t.slice(c + 1).trim();
-      trailers[k] = trailers[k] ? `${trailers[k]}, ${v}` : v;
+      if (c > 0) trailers[t.slice(0, c).trim()] = t.slice(c + 1).trim();
     }
     const tokens = rec.slice(at).split('\0').map((t) => t.replace(/^\n+/, '')).filter((t) => t !== '');
     const changes: PathChange[] = [];
@@ -252,16 +268,6 @@ export async function ignoredPaths(cwd: string, paths: string[]): Promise<Set<st
   return new Set(out.split('\0').filter((p) => p));
 }
 
-/** Committer time of HEAD in epoch ms; 0 for an unborn branch. Why: steps
- *  that ended before HEAD was made are history, not pending work. */
-export async function headTime(cwd: string): Promise<number> {
-  try {
-    return Number((await git(cwd, ['show', '-s', '--format=%ct', 'HEAD'])).trim()) * 1000;
-  } catch {
-    return 0;
-  }
-}
-
 /** Content of the blob named `obj` (`rev:path` or a blob id), empty when it
  *  does not exist. Backs the diff editor's sides for commits, HEAD and the
  *  index. */
@@ -277,4 +283,115 @@ export async function show(cwd: string, obj: string): Promise<Buffer> {
  *  watching it covers HEAD, index and ref changes of every worktree. */
 export async function commonDir(cwd: string): Promise<string> {
   return (await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+}
+
+
+/** Full message of a commit. */
+export async function commitMessage(cwd: string, sha: string): Promise<string> {
+  return (await git(cwd, ['log', '-1', '--format=%B', sha])).trim();
+}
+
+// --- Cherry-pick primitives ---
+// Building blocks of pick.ts. They write objects (hash-object, merge-file
+// --object-id) and the index (update-index), never refs or the working
+// tree. Needs git 2.43+ (merge-file --object-id).
+
+/** One tree or index entry. `oid` '' = the path is absent. */
+export interface TreeEntry { path: string; mode: string; oid: string }
+
+/** Object id of `rev` (`git rev-parse --verify`), undefined when it does not
+ *  resolve. */
+export async function revParse(cwd: string, rev: string): Promise<string | undefined> {
+  try {
+    return (await git(cwd, ['rev-parse', '--verify', '--quiet', '--end-of-options', rev])).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Write a file into the object store. `as` (worktree-relative) chooses the
+ *  .gitattributes filters, as `git add` of that path would apply them. */
+export async function hashFile(cwd: string, file: string, as?: string): Promise<string> {
+  return (await git(cwd, ['hash-object', '-w', ...(as ? [`--path=${as}`] : []), '--', file])).trim();
+}
+
+/** Write bytes into the object store, unfiltered. */
+export async function hashBlob(cwd: string, content: Buffer): Promise<string> {
+  return (await git(cwd, ['hash-object', '-w', '--no-filters', '--stdin'], content)).trim();
+}
+
+/** Index records for `update-index --index-info`: an entry at `stage`, or
+ *  the path's removal (every stage) when `oid` is ''. `zero` is the null id
+ *  of the repository's hash (40 or 64 zeros). */
+export function indexRecord(e: TreeEntry, stage: number, zero: string): string {
+  return e.oid ? `${e.mode} ${e.oid} ${stage}\t${e.path}` : `0 ${zero}\t${e.path}`;
+}
+
+/** Write index records (`git update-index -z --index-info`). Records hold
+ *  no stat data, so refreshIndex() should follow once the files are written. */
+export async function updateIndex(cwd: string, records: string[], env?: Record<string, string>): Promise<void> {
+  if (records.length) await gitRaw(cwd, ['update-index', '-z', '--index-info'], records.join('\0') + '\0', env);
+}
+
+/** Three-way merge of blobs, base → theirs into ours (`git merge-file -p
+ *  --object-id`), with `labels` on the conflict markers. Nothing is
+ *  written; resolves with the merged bytes and the number of conflicts. */
+export async function mergeBlobs(cwd: string, ours: string, base: string, theirs: string, labels: [string, string, string]): Promise<{ content: Buffer; conflicts: number }> {
+  const r = await gitCode(cwd, ['merge-file', '-p', '--object-id', '-L', labels[0], '-L', labels[1], '-L', labels[2], ours, base, theirs]);
+  if (r.code < 0 || r.code >= 128) throw new Error(r.msg);
+  return { content: r.out, conflicts: r.code };
+}
+
+/** Refresh the index's stat data (`git update-index -q --refresh`). Why:
+ *  entries from --index-info carry none, so every such file would look
+ *  modified. Exit status 1 only says that some paths need a merge. */
+export async function refreshIndex(cwd: string): Promise<void> {
+  await gitCode(cwd, ['update-index', '-q', '--refresh']);
+}
+
+/** Index entries of `paths` (`git ls-files -s -z`): stage-0 entries, and
+ *  the paths with conflict stages. Absent paths are left out. */
+export async function indexEntries(cwd: string, paths: string[]): Promise<{ entries: Map<string, TreeEntry>; unmerged: Set<string> }> {
+  const entries = new Map<string, TreeEntry>(), unmerged = new Set<string>();
+  for (let i = 0; i < paths.length; i += 500) {
+    const out = await git(cwd, ['ls-files', '-s', '-z', '--full-name', '--', ...paths.slice(i, i + 500).map((p) => `:(top,literal)${p}`)]);
+    // "mode oid stage\tpath"
+    for (const e of out.split('\0')) {
+      const tab = e.indexOf('\t');
+      if (tab < 0) continue;
+      const [mode, oid, stage] = e.slice(0, tab).split(' ');
+      const p = e.slice(tab + 1);
+      if (stage === '0') entries.set(p, { path: p, mode: mode!, oid: oid! });
+      else unmerged.add(p);
+    }
+  }
+  return { entries, unmerged };
+}
+
+/** 3-way merge of file contents (`git merge-file -p`, temporary files,
+ *  nothing written to the repository): the result, and whether it holds
+ *  conflicts. Why content: a pick that merges several changes into one
+ *  file in turn (model.ts unit marks) merges each onto the last result. */
+export async function mergeText(cwd: string, ours: Buffer, base: Buffer, theirs: Buffer): Promise<{ conflict: boolean; out: Buffer }> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'worktrack-merge-'));
+  try {
+    const [o, b, t] = ['ours', 'base', 'theirs'].map((n) => path.join(dir, n)) as [string, string, string];
+    await Promise.all([fs.writeFile(o, ours), fs.writeFile(b, base), fs.writeFile(t, theirs)]);
+    // -p: result to stdout, the files stay as written. Exit status = number
+    // of conflicts; negative or >= 128 is a failure.
+    const r = await gitCode(cwd, ['merge-file', '-p', '-q', o, b, t]);
+    if (r.code < 0 || r.code >= 128) throw new Error(r.msg);
+    return { conflict: r.code > 0, out: r.out };
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Does `ours` already contain the change base → theirs? mergeText:
+ *  'contained' when the result equals ours, 'clean' when it merges
+ *  otherwise, 'conflict' else. Why: the fallback cut (model.ts) drops
+ *  links whose change the baseline holds; marks ask for conflicts. */
+export async function mergeCheck(cwd: string, ours: Buffer, base: Buffer, theirs: Buffer): Promise<'contained' | 'clean' | 'conflict'> {
+  const r = await mergeText(cwd, ours, base, theirs);
+  return r.conflict ? 'conflict' : r.out.equals(ours) ? 'contained' : 'clean';
 }
