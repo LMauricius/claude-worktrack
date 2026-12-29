@@ -8,7 +8,7 @@ import * as path from 'node:path';
 import { blobId, dirtyFiles, headBlobs, headTime, ignoredPaths, unmergedCommits } from './git';
 import type { CommitInfo, DirtyFile, FileStatus, WorktreeInfo } from './git';
 import { ownerOf } from './claude';
-import type { Agent, Backup, Checkpoint } from './claude';
+import type { Agent, Backup, Checkpoint, PromptSource } from './claude';
 
 /** Blob id cache, keyed by absolute path and validated by (size, mtime).
  *  Why: Current compares every dirty file with its last known state on each
@@ -69,6 +69,13 @@ function clock(ms: number): string {
   return d.toDateString() === new Date().toDateString() ? hm : `${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} ${hm}`;
 }
 
+/** Was a commit made by Claude? Why: its icon tells Claude's commits from
+ *  human ones. Claude-* trailers, or Claude Code's default co-author line. */
+function isClaudeCommit(trailers: Record<string, string>): boolean {
+  return Object.keys(trailers).some((k) => k.startsWith('Claude-'))
+    || /noreply@anthropic\.com/i.test(trailers['Co-Authored-By'] ?? trailers['Co-authored-by'] ?? '');
+}
+
 /** Diff status from its sides. */
 function statusOf(left: Side, right: Side): FileStatus {
   return left.k === 'none' ? 'A' : right.k === 'none' ? 'D' : 'M';
@@ -116,6 +123,7 @@ function stepGroup(root: string, r: RawStep, files: FileChange[], who: string): 
   return {
     id: `s:${root}:${cp.sessionId}:${cp.messageId}`,
     kind: 'step',
+    source: cp.source,
     label: cp.prompt || 'Checkpoint',
     description: `${who} · ${clock(cp.time)}`,
     tooltip: `${cp.prompt || 'Checkpoint'}\n\nSession: ${who} (${cp.sessionId})\nPrompt: ${new Date(cp.time).toLocaleString()}\nCheckpoint: ${cp.messageId}`,
@@ -126,10 +134,11 @@ function stepGroup(root: string, r: RawStep, files: FileChange[], who: string): 
 
 /** A Current group. Why: worktrees, their sessions and outside sessions
  *  each have one, differing only in id, files and tooltip. */
-function currentGroup(id: string, files: FileChange[], tooltip: string): Group {
+function currentGroup(id: string, source: GroupSource, files: FileChange[], tooltip: string): Group {
   return {
     id,
     kind: 'current',
+    source,
     label: 'Current',
     description: files.length ? `${files.length} file${files.length > 1 ? 's' : ''}` : 'no changes',
     tooltip: `${tooltip}\nClick to keep the focus on the newest work.`,
@@ -167,9 +176,15 @@ export interface FileChange {
 
 export type GroupKind = 'commit' | 'step' | 'current';
 
+/** Where a group's message comes from. Commits: 'claude' or 'user'. Steps:
+ *  their prompt's source. Current: 'claude' for a session's unfinished turn,
+ *  'none' for unclaimed local work. */
+export type GroupSource = PromptSource | 'claude';
+
 export interface Group {
   id: string;             // stable: c:<wt>:<sha> | s:<root>:<session>:<msg> | cur:<root>[:<session>]
   kind: GroupKind;
+  source: GroupSource;
   label: string;          // commit subject | prompt line | "Current"
   description: string;    // short sha / agent name / time
   tooltip: string;
@@ -323,13 +338,13 @@ export async function buildWorktree(inp: BuildInput): Promise<WorktreeModel> {
   const own = new Map<string, FileChange[]>(active.map((s) => [s, []]));
   const rest: FileChange[] = [];
   curFiles.forEach(({ f }, i) => (owners[i] ? own.get(owners[i])! : rest).push(f));
-  const current = currentGroup(`cur:${wt}`, rest, 'Local work since the last commit or Claude checkpoint.');
+  const current = currentGroup(`cur:${wt}`, 'none', rest, 'Local work since the last commit or Claude checkpoint.');
   // A listed session without work gets a node only while it runs, so
   // agents=all does not list every old session.
   const live = new Set(inp.agents.filter((a) => a.live).map((a) => a.sessionId));
   const sessions = active.filter((s) => listed.has(s) && (live.has(s) || sessionGroups.get(s)!.length || own.get(s)!.length)).map((s) => sessionModel(wt, s, inp.sessionLabel(s), inp.agents, [
     ...sessionGroups.get(s)!,
-    currentGroup(`cur:${wt}:${s}`, own.get(s)!, "Work of this session's unfinished turn."),
+    currentGroup(`cur:${wt}:${s}`, 'claude', own.get(s)!, "Work of this session's unfinished turn."),
   ]));
 
   // --- Commits (oldest first, so the list reads down to Current) ---
@@ -338,6 +353,7 @@ export async function buildWorktree(inp: BuildInput): Promise<WorktreeModel> {
     return {
       id: `c:${wt}:${c.sha}`,
       kind: 'commit',
+      source: isClaudeCommit(c.trailers) ? 'claude' : 'user',
       label: c.subject,
       description: c.sha.slice(0, 7) + (agent ? ` · ${agent}` : ''),
       tooltip: `${c.subject}\n\n${c.sha}\n${new Date(c.time).toLocaleString()}`
@@ -394,7 +410,7 @@ export async function buildOutside(inp: OutsideInput): Promise<SessionModel[]> {
     if (!steps.length && !files.length) continue;
     sessions.push(sessionModel(OUTSIDE_ROOT, s, inp.sessionLabel(s), inp.agents, [
       ...steps,
-      currentGroup(`cur:${OUTSIDE_ROOT}:${s}`, files, "Outside work of this session's unfinished turn."),
+      currentGroup(`cur:${OUTSIDE_ROOT}:${s}`, 'claude', files, "Outside work of this session's unfinished turn."),
     ]));
   }
   return sessions;

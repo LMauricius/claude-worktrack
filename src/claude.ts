@@ -43,20 +43,28 @@ export function ownerOf(p: string, roots: readonly string[]): string | undefined
   return best;
 }
 
-/** One-line label for a prompt. Why: prompts may be slash commands wrapped in
- *  XML-ish tags, or local command output that is no prompt at all. */
-function promptLabel(content: unknown): string {
+/** One-line label and source of a prompt. Why: prompts may be slash commands
+ *  or shell (`!`) prompts wrapped in XML-ish tags, or command output that is
+ *  no prompt at all (undefined). */
+function promptOf(content: unknown): Prompt | undefined {
   let text = typeof content === 'string' ? content
     : Array.isArray(content) ? content.map((c) => (c && c.type === 'text' && typeof c.text === 'string' ? c.text : '')).join(' ')
     : '';
-  if (text.startsWith('<local-command-')) return '';
+  if (text.startsWith('<local-command-') || text.startsWith('<bash-std')) return undefined;
+  let source: PromptSource = 'user';
   const cmd = /<command-name>([^<]*)<\/command-name>/.exec(text);
+  const sh = cmd ? null : /^<bash-input>([^]*?)(?:<\/bash-input>|$)/.exec(text);
   if (cmd) {
     const args = /<command-args>([^<]*)<\/command-args>/.exec(text);
     text = `${cmd[1]} ${args?.[1] ?? ''}`;
+    source = 'command';
+  } else if (sh) {
+    text = `! ${sh[1]}`;
+    source = 'shell';
   }
   text = text.replace(/\s+/g, ' ').trim();
-  return text.length > 120 ? text.slice(0, 119) + '…' : text;
+  if (!text) return undefined;
+  return { text: text.length > 120 ? text.slice(0, 119) + '…' : text, source };
 }
 
 /** Is a process alive? Why: the session registry keeps files of crashed
@@ -141,11 +149,18 @@ export interface Backup {
   version: number;
 }
 
+/** Who wrote a prompt: typed text, a slash command, a shell (`!`) prompt;
+ *  'none' when the checkpoint has no known prompt. */
+export type PromptSource = 'user' | 'command' | 'shell' | 'none';
+
+export interface Prompt { text: string; source: PromptSource }
+
 export interface Checkpoint {
   sessionId: string;
   messageId: string;      // prompt uuid; also the /rewind target
   time: number;           // epoch ms of the snapshot
   prompt: string;         // one-line prompt text (label), '' if unknown
+  source: PromptSource;   // 'none' iff prompt is ''
   snapshot: Map<string, Backup>;  // abs path → state when this turn started (tracked files)
   before: Map<string, Backup>;    // snapshot + files first touched during this turn
 }
@@ -169,7 +184,7 @@ interface SessionState {
   cwd: string;
   title: string;
   mtime: number;
-  prompts: Map<string, string>;   // prompt uuid → label
+  prompts: Map<string, Prompt>;   // prompt uuid → label and source
   order: string[];                // snapshot messageIds, first-seen order
   snaps: Map<string, { time: number; backups: Map<string, Backup> }>;
   deltas: Map<string, Map<string, Backup>>;
@@ -365,7 +380,8 @@ export class ClaudeIndex {
       for (const [p, b] of snap.backups) if (abs(p)) snapshot.set(abs(p), b);
       const before = new Map(snapshot);
       for (const [p, b] of s.deltas.get(id) ?? []) if (abs(p) && !before.has(abs(p))) before.set(abs(p), b);
-      return { sessionId: s.sessionId, messageId: id, time: snap.time, prompt: s.prompts.get(id) ?? '', snapshot, before };
+      const pr = s.prompts.get(id);
+      return { sessionId: s.sessionId, messageId: id, time: snap.time, prompt: pr?.text ?? '', source: pr?.source ?? 'none', snapshot, before };
     });
   }
 
@@ -417,8 +433,8 @@ export class ClaudeIndex {
           s.cache = undefined;
         }
         if (o.isSidechain || o.isMeta || typeof o.uuid !== 'string') continue;
-        const label = promptLabel(o.message?.content);
-        if (label) s.prompts.set(o.uuid, label);
+        const pr = promptOf(o.message?.content);
+        if (pr) s.prompts.set(o.uuid, pr);
       } else if (o.type === 'ai-title' && typeof o.aiTitle === 'string') {
         s.title = o.aiTitle;
       }

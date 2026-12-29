@@ -99,7 +99,14 @@ function followOf(node: Node): { root: string; id: string } | undefined {
   return node.t === 'group' && node.g.kind === 'current' ? { root: node.root, id: node.id } : undefined;
 }
 
-const GROUP_ICON: Record<Group['kind'], string> = { commit: 'git-commit', step: 'history', current: 'edit' };
+/** Group icon by kind, then source (see GroupSource). */
+function groupIcon(g: Group): string {
+  switch (g.kind) {
+    case 'commit': return g.source === 'claude' ? 'robot' : 'git-commit';
+    case 'current': return g.source === 'claude' ? 'edit' : 'star-full';
+    case 'step': return g.source === 'user' ? 'comment' : g.source === 'command' ? 'symbol-event' : g.source === 'shell' ? 'terminal' : 'history';
+  }
+}
 const C = vscode.TreeItemCollapsibleState;
 
 export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disposable {
@@ -248,7 +255,7 @@ export class WorktrackView implements vscode.TreeDataProvider<Node>, vscode.Disp
         item = new vscode.TreeItem(n.g.label, state);
         item.description = n.g.description;
         item.tooltip = n.g.tooltip;
-        item.iconPath = new vscode.ThemeIcon(GROUP_ICON[n.g.kind]);
+        item.iconPath = new vscode.ThemeIcon(groupIcon(n.g));
         item.contextValue = n.g.kind;
         item.command = click;
         break;

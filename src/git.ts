@@ -79,7 +79,7 @@ export interface CommitInfo {
   parent: string;         // first parent ('' for a root commit); diff left side
   subject: string;
   time: number;           // committer time, epoch ms
-  trailers: Record<string, string>;  // Claude-Session, Claude-Agent, ... when present
+  trailers: Record<string, string>;  // Claude-Session, Claude-Agent, ... when present; repeated keys joined by ', '
   changes: PathChange[];
 }
 
@@ -145,7 +145,10 @@ export async function unmergedCommits(cwd: string, base: string, head: string, h
     const trailers: Record<string, string> = {};
     for (const t of f[4]!.split('\x1f')) {
       const c = t.indexOf(':');
-      if (c > 0) trailers[t.slice(0, c).trim()] = t.slice(c + 1).trim();
+      if (c <= 0) continue;
+      // Keys may repeat (several Co-Authored-By): keep every value.
+      const k = t.slice(0, c).trim(), v = t.slice(c + 1).trim();
+      trailers[k] = trailers[k] ? `${trailers[k]}, ${v}` : v;
     }
     const tokens = rec.slice(at).split('\0').map((t) => t.replace(/^\n+/, '')).filter((t) => t !== '');
     const changes: PathChange[] = [];
