@@ -224,6 +224,23 @@ export async function headBlobs(cwd: string, paths: string[]): Promise<Map<strin
   return map;
 }
 
+/** Blob ids of every version `p` had in the history of `rev` (`git log
+ *  --raw`, both sides of each change). Why: when no recorded state of a
+ *  file equals the baseline, the chain starts at the newest state that some
+ *  commit held, so that its links are real recorded changes (model.ts,
+ *  fallbackCut). Empty for an unborn `rev` or a path git never had. */
+export async function pathVersions(cwd: string, rev: string, p: string): Promise<Set<string>> {
+  const out = await git(cwd, ['log', '-z', '--format=', '--raw', '--no-abbrev', '--no-renames', rev, '--', `:(top,literal)${p}`]).catch(() => '');
+  // Records: ":mode mode old new status\0path\0"; paths are skipped.
+  const blobs = new Set<string>();
+  for (const t of out.split('\0')) {
+    if (!t.startsWith(':')) continue;
+    const [, , oldId, newId] = t.split(' ');
+    for (const b of [oldId, newId]) if (b && !ZERO.test(b)) blobs.add(b);
+  }
+  return blobs;
+}
+
 /** The subset of `paths` that .gitignore rules exclude (`git check-ignore`).
  *  Why: Claude also edits ignored files (local notes, build output); that
  *  work is never meant for the main branch, so it is not tracked here.
