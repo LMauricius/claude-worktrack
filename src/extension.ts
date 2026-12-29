@@ -8,6 +8,8 @@ import { commonDir, git, listWorktrees, show } from './git';
 import { ClaudeIndex } from './claude';
 import type { AgentFilter } from './claude';
 import { buildOutside, buildWorktree } from './model';
+import type { StepName } from './model';
+import { StepNamer } from './names';
 import { ROW_SCHEME, SIDE_SCHEME, WorktrackView } from './view';
 import type { ViewMode } from './view';
 
@@ -158,6 +160,18 @@ async function start(ctx: vscode.ExtensionContext, out: vscode.OutputChannel): P
   const configDir = path.resolve(cfg().get<string>('claudeConfigDir') || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
   const index = new ClaudeIndex(configDir);
   const view = new WorktrackView(cfg().get<ViewMode>('viewMode') ?? 'list');
+  // Created on first use, so the default setting never spawns or reads anything.
+  let namer: StepNamer | undefined;
+  const stepName = (): StepName | undefined => {
+    if (cfg().get<string>('stepNames') !== 'claude') return undefined;
+    if (!namer) {
+      const dir = ctx.globalStorageUri.fsPath;
+      void fsp.mkdir(dir, { recursive: true }).catch(() => undefined);
+      namer = new StepNamer(path.join(dir, 'step-names.json'), configDir, () => trigger(), (m) => out.appendLine(m));
+    }
+    const n = namer;
+    return (key, input) => n.get(key, input);
+  };
 
   // --- Rebuild ---
   // Skipped while the view is hidden; the next show catches up.
@@ -178,15 +192,18 @@ async function start(ctx: vscode.ExtensionContext, out: vscode.OutputChannel): P
     const recentMs = (cfg().get<number>('recentMinutes') ?? 60) * 60_000;
     const hideCherryPicked = cfg().get<boolean>('hideCherryPicked') ?? true;
     const hideStaged = cfg().get<boolean>('hideStaged') ?? true;
+    const name = stepName();
     const models = await Promise.all(wts.map((info) => buildWorktree({
       info, base, hideCherryPicked, hideStaged, worktreePaths: paths, checkpoints,
       agents: index.agents(info.path, filter, recentMs),
       sessionLabel: (id) => index.sessionLabel(id),
+      stepName: name,
     })));
     const outside = await buildOutside({
       worktreePaths: paths, checkpoints, since: Date.now() - recentMs,
       agents: models.flatMap((m) => m.agents),
       sessionLabel: (id) => index.sessionLabel(id),
+      stepName: name,
     });
     view.setModel(models, outside);
 

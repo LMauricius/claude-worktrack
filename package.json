@@ -76,6 +76,16 @@
           "minimum": 1,
           "description": "Activity window, in minutes, for worktrack.agents set to recent."
         },
+        "worktrack.stepNames": {
+          "type": "string",
+          "enum": ["local", "claude"],
+          "enumDescriptions": [
+            "Name steps from the turn's plan, its single task, or its prompt, without leaving the machine.",
+            "Ask Claude Code (claude -p, Haiku) for a git commit subject per completed step. Sends the prompt line and the changed paths, never file contents. Names are cached."
+          ],
+          "default": "local",
+          "description": "How steps are named."
+        },
         "worktrack.claudeConfigDir": {
           "type": "string",
           "default": "",

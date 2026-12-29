@@ -2,7 +2,7 @@
 
 A VS Code view that shows the Claude Code work in your repository that has not reached the main branch yet. It lists every git worktree with the agents working in it. Under each worktree you see its unmerged commits, then Claude's undo checkpoints, and finally the local changes that belong to neither. Work that Claude does on files outside every worktree is listed separately, per session.
 
-The view appears as **Claude Work** in the Source Control sidebar. It reads git and Claude Code's local files only; it never writes to either.
+The view appears as **Claude Work** in the Source Control sidebar. It reads git and Claude Code's local files only; it never writes to either. It contacts nothing, unless you opt in to generated step names.
 
 ## Requirements
 
@@ -46,7 +46,17 @@ Every step and Current node lists its changed files.
 
 **Steps** are Claude Code's undo checkpoints, the same points that `/rewind` restores. Each submitted prompt starts a checkpoint, so one step covers the file edits of one prompt. A step is listed while its result is not yet in HEAD. Once the work is committed, the step disappears and the commit takes its place.
 
-**Current** holds everything else that differs on disk: work since the latest checkpoint, edits made outside Claude, and edits made by shell commands. A session's newest prompt has no closing checkpoint yet, so its work stays in Current until the next prompt is sent.
+A step is named after the change it was meant to make, in the style of a git commit subject. The name comes from the first source that has one:
+
+1. The title of a plan that Claude presented during the turn.
+2. The task, when Claude tracked exactly one during the turn.
+3. The prompt's first sentence, without openers such as "please" or "can you".
+4. The previous step's name, when the prompt only continues it ("yes", "do it") or is a slash command.
+5. The names of the changed files.
+
+With `worktrack.stepNames` set to `claude`, Claude Code generates the name of each completed step instead (see Settings). The full prompt line is always in the tooltip.
+
+**Current** holds everything else that differs on disk: work since the latest checkpoint, edits made outside Claude, and edits made by shell commands. A session's newest prompt has no closing checkpoint yet, so its work stays in Current until the next prompt is sent. When the work belongs to one session, the description beside Current names the change of that unfinished turn.
 
 A session belongs to a worktree when it was started there or when it edited files there, so sessions started elsewhere (for example with `/add-dir`) are included. Files changed inside a worktree always belong to that worktree. Files matched by `.gitignore` are left out.
 
@@ -73,6 +83,7 @@ Clicking a file opens its diff. The **Open File** button on a row opens the file
 | `worktrack.hideStaged` | `true` | Treat staged changes as committed. Steps and Current are compared with the index instead of HEAD, so only unstaged work is shown. |
 | `worktrack.agents` | `recent` | Which agents are listed: `live` (running only), `recent` (running, or active within `recentMinutes`) or `all`. |
 | `worktrack.recentMinutes` | `60` | The activity window for `recent`, and how long steps stay under **Outside worktrees**. |
+| `worktrack.stepNames` | `local` | How steps are named. `local` uses the sources listed under **Steps**. `claude` runs `claude -p` with the Haiku model once per completed step and uses its answer as the name. It sends the prompt line, the local name and the changed paths; it never sends file contents. The runs use no tools and save no session. Names are cached, so each step costs one run. |
 | `worktrack.claudeConfigDir` | empty | The Claude Code configuration directory. When empty, it is `$CLAUDE_CONFIG_DIR`, or else `~/.claude`. Takes effect after a window reload. |
 
 ## Limitations
